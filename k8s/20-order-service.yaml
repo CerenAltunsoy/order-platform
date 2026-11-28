@@ -1,0 +1,60 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: order-service
+  namespace: order-platform
+spec:
+  # 2 kopya: outbox'taki FOR UPDATE SKIP LOCKED ve Redis cache'in neden paylaşımlı
+  # olması gerektiği (in-memory cache olsaydı iki pod farklı veri görürdü) burada anlam kazanır.
+  replicas: 2
+  selector:
+    matchLabels: { app: order-service }
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }   # güncelleme sırasında kesinti yok
+  template:
+    metadata:
+      labels: { app: order-service }
+    spec:
+      containers:
+        - name: order-service
+          image: order-platform/order-service:latest
+          imagePullPolicy: IfNotPresent      # kind/minikube'e yerelde yüklenen imajı kullan
+          ports:
+            - containerPort: 8081
+          env:
+            - name: DB_URL
+              valueFrom: { configMapKeyRef: { name: platform-config, key: ORDERS_DB_URL } }
+            - name: DB_USERNAME
+              value: orders_user
+            - name: DB_PASSWORD
+              valueFrom: { secretKeyRef: { name: db-credentials, key: ORDERS_DB_PASSWORD } }
+            - name: REDIS_HOST
+              valueFrom: { configMapKeyRef: { name: platform-config, key: REDIS_HOST } }
+            - name: KAFKA_BOOTSTRAP_SERVERS
+              valueFrom: { configMapKeyRef: { name: platform-config, key: KAFKA_BOOTSTRAP_SERVERS } }
+          # startupProbe: JVM yavaş açılır; açılış bitene kadar liveness devreye girmez,
+          # yoksa K8s "cevap vermiyor" deyip pod'u sürekli yeniden başlatabilir.
+          startupProbe:
+            httpGet: { path: /actuator/health/liveness, port: 8081 }
+            periodSeconds: 5
+            failureThreshold: 30
+          livenessProbe:          # başarısız olursa: container yeniden başlatılır
+            httpGet: { path: /actuator/health/liveness, port: 8081 }
+            periodSeconds: 10
+          readinessProbe:         # başarısız olursa: pod Service'ten çıkarılır, trafik almaz
+            httpGet: { path: /actuator/health/readiness, port: 8081 }
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 200m, memory: 384Mi }
+            limits: { memory: 768Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: order-service
+  namespace: order-platform
+spec:
+  selector: { app: order-service }
+  ports:
+    - port: 8081

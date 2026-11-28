@@ -1,0 +1,61 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  namespace: order-platform
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: frontend }
+  template:
+    metadata:
+      labels: { app: frontend }
+    spec:
+      containers:
+        - name: frontend
+          image: order-platform/frontend:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 80
+          readinessProbe:
+            httpGet: { path: /, port: 80 }
+          resources:
+            requests: { cpu: 20m, memory: 32Mi }
+            limits: { memory: 64Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  namespace: order-platform
+spec:
+  selector: { app: frontend }
+  ports:
+    - port: 80
+---
+# Ingress: cluster dışından gelen HTTP trafiğini path'e göre servislere dağıtır
+# (bir ingress controller gerekir, ör. ingress-nginx). Burada API çağrıları
+# doğrudan servislere gider; frontend'in nginx'i sadece statik dosya sunar.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: order-platform
+  namespace: order-platform
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: order-platform.local
+      http:
+        paths:
+          - path: /api/orders
+            pathType: Prefix
+            backend:
+              service: { name: order-service, port: { number: 8081 } }
+          - path: /api/products
+            pathType: Prefix
+            backend:
+              service: { name: inventory-service, port: { number: 8082 } }
+          - path: /
+            pathType: Prefix
+            backend:
+              service: { name: frontend, port: { number: 80 } }

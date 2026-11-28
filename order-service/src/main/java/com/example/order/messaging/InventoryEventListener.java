@@ -1,0 +1,33 @@
+package com.example.order.messaging;
+
+import com.example.order.service.OrderService;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.stereotype.Component;
+
+@Component
+public class InventoryEventListener {
+
+    private static final Logger log = LoggerFactory.getLogger(InventoryEventListener.class);
+
+    private final ObjectMapper objectMapper;
+    private final OrderService orderService;
+
+    public InventoryEventListener(ObjectMapper objectMapper, OrderService orderService) {
+        this.objectMapper = objectMapper;
+        this.orderService = orderService;
+    }
+
+    @KafkaListener(topics = Topics.INVENTORY_EVENTS, groupId = "order-service")
+    public void onInventoryResult(ConsumerRecord<String, String> record) throws JsonProcessingException {
+        log.debug("inventory-events alındı: partition={}, offset={}, key={}", record.partition(), record.offset(), record.key());
+        // Bozuk JSON gelirse exception fırlar; KafkaConfig'teki error handler mesajı
+        // tekrar denemeden doğrudan DLT'ye yollar (poison pill koruması).
+        InventoryResultEvent event = objectMapper.readValue(record.value(), InventoryResultEvent.class);
+        orderService.applyInventoryResult(event);
+    }
+}

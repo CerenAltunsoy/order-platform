@@ -1,0 +1,42 @@
+# ConfigMap: gizli olmayan ayarlar. Secret: şifreler.
+# Not: Secret'lar sadece base64'tür, şifreli DEĞİLDİR. Gerçek ortamda Sealed Secrets,
+# External Secrets Operator veya Vault gibi bir çözüm kullanılır; şifre git'e konmaz.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: platform-config
+  namespace: order-platform
+data:
+  KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+  REDIS_HOST: redis
+  ORDERS_DB_URL: jdbc:postgresql://postgres:5432/orders_db
+  INVENTORY_DB_URL: jdbc:postgresql://postgres:5432/inventory_db
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: db-credentials
+  namespace: order-platform
+type: Opaque
+stringData:                       # stringData: düz metin yazılır, K8s base64'e kendisi çevirir
+  POSTGRES_PASSWORD: postgres
+  ORDERS_DB_PASSWORD: orders_pass
+  INVENTORY_DB_PASSWORD: inventory_pass
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-init
+  namespace: order-platform
+data:
+  init-databases.sh: |
+    #!/bin/bash
+    set -euo pipefail
+    psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname postgres <<-EOSQL
+        CREATE USER orders_user WITH PASSWORD '${ORDERS_DB_PASSWORD}';
+        CREATE DATABASE orders_db OWNER orders_user;
+        CREATE USER inventory_user WITH PASSWORD '${INVENTORY_DB_PASSWORD}';
+        CREATE DATABASE inventory_db OWNER inventory_user;
+        REVOKE ALL ON DATABASE orders_db FROM PUBLIC;
+        REVOKE ALL ON DATABASE inventory_db FROM PUBLIC;
+    EOSQL

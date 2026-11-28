@@ -1,0 +1,56 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inventory-service
+  namespace: order-platform
+spec:
+  # order-events topic'i 3 partition'lı. Aynı consumer group'ta partition sayısından
+  # fazla consumer olursa fazlası boşta bekler. 2 pod x 3 thread = 6 consumer, 3'ü boşta.
+  replicas: 2
+  selector:
+    matchLabels: { app: inventory-service }
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  template:
+    metadata:
+      labels: { app: inventory-service }
+    spec:
+      containers:
+        - name: inventory-service
+          image: order-platform/inventory-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8082
+          env:
+            - name: DB_URL
+              valueFrom: { configMapKeyRef: { name: platform-config, key: INVENTORY_DB_URL } }
+            - name: DB_USERNAME
+              value: inventory_user
+            - name: DB_PASSWORD
+              valueFrom: { secretKeyRef: { name: db-credentials, key: INVENTORY_DB_PASSWORD } }
+            - name: KAFKA_BOOTSTRAP_SERVERS
+              valueFrom: { configMapKeyRef: { name: platform-config, key: KAFKA_BOOTSTRAP_SERVERS } }
+          startupProbe:
+            httpGet: { path: /actuator/health/liveness, port: 8082 }
+            periodSeconds: 5
+            failureThreshold: 30
+          livenessProbe:
+            httpGet: { path: /actuator/health/liveness, port: 8082 }
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: { path: /actuator/health/readiness, port: 8082 }
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 200m, memory: 384Mi }
+            limits: { memory: 768Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: inventory-service
+  namespace: order-platform
+spec:
+  selector: { app: inventory-service }
+  ports:
+    - port: 8082

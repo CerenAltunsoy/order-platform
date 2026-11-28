@@ -1,0 +1,58 @@
+server:
+  port: 8081
+  shutdown: graceful            # Pod kapanırken elindeki istekleri bitirip öyle kapanır (K8s rolling update için önemli)
+
+spring:
+  application:
+    name: order-service
+  threads:
+    virtual:
+      enabled: true             # Java 21 virtual thread'leri: Tomcat, @Scheduled ve Kafka listener'ları virtual thread üzerinde çalışır
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/orders_db}
+    username: ${DB_USERNAME:orders_user}
+    password: ${DB_PASSWORD:orders_pass}
+  jpa:
+    open-in-view: false         # Lazy loading'in controller katmanına sızmasını engeller
+    hibernate:
+      ddl-auto: validate        # Şemayı Flyway yönetir, Hibernate sadece doğrular
+    properties:
+      hibernate:
+        default_batch_fetch_size: 50   # N+1 problemini hafifletir: lazy koleksiyonları 50'şerli IN sorgusuyla yükler
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:29092}
+    producer:
+      acks: all                 # Mesaj tüm in-sync replica'lara yazılmadan "başarılı" sayılmaz
+      properties:
+        enable.idempotence: true
+    consumer:
+      group-id: order-service
+      auto-offset-reset: earliest
+    listener:
+      ack-mode: record          # Her kayıt başarıyla işlendikten sonra offset commit edilir
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      probes:
+        enabled: true           # /actuator/health/liveness ve /readiness (K8s probe'ları bunları kullanır)
+
+app:
+  outbox:
+    poll-interval-ms: 500
+    batch-size: 50
+  kafka:
+    partitions: 3
+    replication-factor: 1
+
+logging:
+  level:
+    com.example.order: INFO

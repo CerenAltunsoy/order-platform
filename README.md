@@ -1,15 +1,60 @@
 # Order Platform
 
-Java 21, Spring Boot, Kafka, Redis, PostgreSQL, Docker, Kubernetes, React ve TypeScript ile yazılmış,
-**öğrenme amaçlı** küçük bir microservice projesi. Amaç özellik sayısı değil; 5 yıllık bir backend
-geliştiricinin her gün karşılaştığı kavramları (dağıtık transaction, olay tabanlı iletişim,
-idempotency, önbellek tutarlılığı, container orkestrasyonu) az ve okunabilir kodla göstermek.
 
-> ⚠️ Bu kodda **bilinçli olarak bırakılmış 2 hata** var. İkisi de yapay zekâyla hızlı kod
-> yazarken sık görülen türden: kod derlenir, birim testleri geçer, ilk bakışta doğru görünür.
-> Ama çalışan sistemde yanlış davranır.
+Two microservices built with Java 21, Spring Boot 3, Kafka, Redis,
+PostgreSQL, Docker, Kubernetes, and a React + TypeScript frontend. The goal is not features. It is to show the problems a backend developer deals with every day (distributed transactions, event-driven
+communication, idempotency, cache consistency, container orchestration) in a small amount of readable code.
 
-## Mimari
+## How it was built: 
+
+I asked the agent to deliberately leave **two bugs of the kind AI-generated code typically has**: code that compiles, asses unit tests and looks right in review, but behaves wrongly in a running system. The agent told me which flows were affected, but not the cause or the fix.
+
+### Bug 1: Partial stock reservation was never rolled back
+
+**Symptom:** For an order with several items, if stock ran out on the second item, the first item's
+stock had already been decreased and stayed decreased. The order was rejected, but the stock was lost.
+
+**Cause:** `ReservationService.process()` called `reserveStock()`, a `@Transactional` method in the
+**same class**. Spring applies `@Transactional` through a proxy, and a call from inside the class
+(`this.reserveStock(...)`) goes around the proxy. So no transaction was ever opened, and each
+`save()` committed on its own. The unit tests used mocks, so they could not see this.
+
+**What I tried first, and why it was wrong:**
+- `@Transactional(rollbackFor = ...)`: changes *which* exceptions roll back, but there was no
+  transaction to roll back.
+- A pessimistic lock: prevents concurrent updates, but does nothing for a single request that
+  partially fails.
+
+Working out why these didn't help is how I understood the proxy model.
+
+**Fix:**
+- Moved the transactional work into its own bean, [`StockReserver`](inventory-service/src/main/java/com/example/inventory/service/StockReserver.java),
+  so the call goes through the Spring proxy and a real transaction is opened.
+- Saved the **idempotency record** (`ProcessedOrder`) **in the same transaction** as the stock update.
+  Before, they were separate writes: if the service crashed between them, Kafka would redeliver the
+  event and the stock would be decreased twice.
+- Rejected orders are recorded by `ReservationService` after the rollback, so a duplicate event
+  returns the stored result instead of being processed again.
+- Rewrote `ReservationServiceTest` and added `StockReserverTest` for the new split.
+
+### Bug 2: Order status stuck at PENDING
+
+**Symptom:** After the inventory service confirmed or rejected an order, the UI kept showing
+`PENDING`.
+
+**Cause:** `OrderService.getOrder()` was `@Cacheable` (Redis), but nothing evicted the cache when
+`applyInventoryResult()` changed the order's status, and the cache had **no TTL**. The first read
+cached the `PENDING` order, and every later read returned that stale copy forever.
+
+**Fix:**
+- Added `@CacheEvict` on `applyInventoryResult()` for the updated order.
+- Made the cache manager **transaction-aware** (`RedisCacheManager...transactionAware()`), so the
+  eviction happens **after the DB commit**. Otherwise a concurrent read between the eviction and the
+  commit could load the old `PENDING` row and put it back in the cache.
+- Added a **10-minute TTL** as a safety net, so a missed eviction can never keep data stale forever.
+
+
+## Architecture
 
 ```mermaid
 flowchart LR
@@ -28,13 +73,13 @@ flowchart LR
     IS --- PG2[(inventory_db)]
 ```
 
-| Bileşen | Sorumluluk |
+| Component | Responsibility |
 |---|---|
-| **order-service** | Siparişi alır, `PENDING` olarak kaydeder, olayı outbox ile Kafka'ya yayınlar, stok cevabına göre siparişi onaylar ya da reddeder. Sipariş okumalarını Redis'te önbellekler. |
-| **inventory-service** | Ürünlerin, fiyatların ve stokların sahibidir. Sipariş olayını tüketip stok ayırır ("ya hep ya hiç") ve sonucu yayınlar. |
-| **frontend** | Ürünleri listeler, sipariş verir, sipariş durumunu polling ile takip eder. |
+| **order-service** | Accepts an order, saves it as `PENDING`, publishes the event to Kafka through an outbox, and confirms or rejects the order based on the inventory result. Caches order reads in Redis. |
+| **inventory-service** | Owns products, prices and stock. Consumes order events, reserves stock all-or-nothing, and publishes the result. |
+| **frontend** | Lists products, places orders, and polls the order status. |
 
-### Bir siparişin yolculuğu (Choreography Saga)
+### The life of an order (choreography saga)
 
 ```mermaid
 sequenceDiagram
@@ -48,56 +93,56 @@ sequenceDiagram
     UI->>OS: POST /api/orders
     OS->>DB1: TX { INSERT order (PENDING) + INSERT outbox_event }
     OS-->>UI: 202 Accepted + Location
-    loop her 500 ms
+    loop every 500 ms
         OS->>DB1: SELECT ... FOR UPDATE SKIP LOCKED
         OS->>K: order-events (key = orderId)
     end
     K->>IS: OrderCreated
-    IS->>DB2: işlendi mi? (idempotency) → stok düş → sonucu kaydet
+    IS->>DB2: TX { already processed? (idempotency) → decrease stock → save result }
     IS->>K: inventory-events (RESERVED / REJECTED)
     K->>OS: InventoryResult
-    OS->>DB1: UPDATE order → CONFIRMED / REJECTED
+    OS->>DB1: UPDATE order → CONFIRMED / REJECTED (cache evicted after commit)
     UI->>OS: GET /api/orders/{id} (polling)
 ```
 
-Merkezi bir "orkestratör" yok: her servis olayı dinleyip kendi işini yapıyor ve yeni bir olay
-yayınlıyor. Buna **choreography** denir. Alternatifi, adımları tek bir servisin yönettiği
-**orchestration**'dır (ör. Temporal, Camunda).
+There is no central orchestrator: each service listens for an event, does its own work and
+publishes a new event. This is **choreography**. The alternative is **orchestration**, where one
+service drives the steps (e.g. Temporal, Camunda).
 
-## Çalıştırma
+## Running it
 
-### Docker Compose (en kolayı)
+### Docker Compose (easiest)
 
 ```bash
 docker compose up --build
 ```
 
-- Arayüz: http://localhost:3000
+- UI: http://localhost:3000
 - order-service: http://localhost:8081/api/orders
 - inventory-service: http://localhost:8082/api/products
 
-Sıfırdan başlamak için (veritabanı dahil):
+To start from scratch (including the databases):
 
 ```bash
 docker compose down -v
 ```
 
-### Geliştirme modu (servisleri IDE'den çalıştırmak)
+### Dev mode (services from the IDE)
 
 ```bash
 docker compose up postgres redis kafka
 ```
 
-Sonra `OrderServiceApplication` ve `InventoryServiceApplication` sınıflarını IDE'den başlat
-(varsayılan ayarlar `localhost`'u gösterir). Frontend için:
+Then start `OrderServiceApplication` and `InventoryServiceApplication` from your IDE (the default
+settings point to `localhost`). For the frontend:
 
 ```bash
 cd frontend && npm install && npm run dev
 ```
 
-http://localhost:5173 adresini aç. Vite, `/api` isteklerini servislere yönlendirir.
+Open http://localhost:5173. Vite proxies `/api` requests to the services.
 
-### Kubernetes (kind ile)
+### Kubernetes (with kind)
 
 ```bash
 kind create cluster --name order-platform
@@ -121,10 +166,10 @@ kubectl apply -f k8s/
 kubectl -n order-platform port-forward svc/frontend 3000:80
 ```
 
-Ingress denemek istersen cluster'a [ingress-nginx](https://kubernetes.github.io/ingress-nginx/deploy/)
-kur ve `/etc/hosts` dosyasına `127.0.0.1 order-platform.local` ekle.
+To try the Ingress, install [ingress-nginx](https://kubernetes.github.io/ingress-nginx/deploy/) in the
+cluster and add `127.0.0.1 order-platform.local` to `/etc/hosts`.
 
-### Testler
+### Tests
 
 ```bash
 cd order-service && mvn test
@@ -134,51 +179,13 @@ cd order-service && mvn test
 cd inventory-service && mvn test
 ```
 
-## Kavram haritası: hangi teknik nerede?
+## Concept map: which technique is where?
 
-| Kavram | Nerede | Neden |
+| Concept | Where | Why |
 |---|---|---|
-| **Transactional Outbox** | `order-service/.../service/OrderService.java` (`createOrder`), `outbox/*` | DB'ye ve Kafka'ya "ya ikisi ya hiçbiri" yazmak (dual write problemi) |
-| **FOR UPDATE SKIP LOCKED** | `OutboxEventRepository.lockNextBatch` | Birden fazla pod aynı outbox satırını aynı anda yayınlamasın |
-| **At-least-once teslim + idempotent consumer** | `ReservationService.process`, `OrderService.applyInventoryResult` | Kafka bir mesajı birden fazla kez teslim edebilir |
-| **Kafka partition key** | `OutboxRelay.send`, `OrderEventListener` | Aynı siparişin olayları aynı partition'a, yani sıralı gider |
-| **Retry + Dead Letter Topic** | `config/KafkaConfig.java` (iki serviste) | Bozuk mesaj (poison pill) partition'ı tıkamasın |
-| **Optimistic locking (`@Version`)** | `Product`, `Order` | Eşzamanlı güncellemede kayıp güncelleme (lost update) olmasın |
-| **Cache-aside (Redis)** | `OrderService.getOrder`, `config/CacheConfig.java` | Sık okunan veriyi DB'ye gitmeden sunmak |
-| **Database per service** | `infra/postgres/init-databases.sh` | Servisler birbirinin tablosuna dokunmasın |
-| **Spring `@Transactional` proxy mantığı** | `OutboxRelay` / `OutboxPublisher` ayrımı | Transaction sadece proxy üzerinden yapılan çağrıda açılır |
-| **ProblemDetail (RFC 9457)** | `GlobalExceptionHandler` | Standart hata gövdesi |
-| **202 Accepted + Location** | `OrderController.create` | Asenkron işlenen istek için doğru HTTP semantiği |
-| **Virtual threads (Java 21)** | `application.yml` → `spring.threads.virtual.enabled` | Bloklayan I/O'yu ucuz thread'lerle ölçeklemek |
-| **Records, switch expression, text block** | DTO'lar, `applyInventoryResult`, native query | Modern Java |
-| **Flyway** | `src/main/resources/db/migration` | Şema versiyonlama; Hibernate sadece `validate` eder |
-| **Multi-stage Docker build** | `*/Dockerfile` | Küçük, root olmayan, katman cache'li imajlar |
-| **Probes, rolling update, resources** | `k8s/20-*.yaml`, `k8s/21-*.yaml` | Kesintisiz deploy ve sağlıklı pod yönetimi |
-| **StatefulSet vs Deployment** | `k8s/10-postgres.yaml` vs `k8s/11-redis.yaml` | Durum tutan ve tutmayan bileşen farkı |
-| **React: effect cleanup, AbortController** | `frontend/src/hooks/useOrderPolling.ts` | Unmount sonrası state güncellemesi ve sızıntı olmasın |
-| **Tek origin / reverse proxy** | `frontend/nginx.conf`, `vite.config.ts`, Ingress | CORS'a gerek kalmadan API çağrısı |
-
-## Bilinçli sadeleştirmeler (gerçek projede farklı olurdu)
-
-- **inventory-service'te dual write var:** stok DB'ye yazılıyor, sonuç Kafka'ya ayrıca gönderiliyor.
-  Gönderim başarısız olursa mesaj tekrar işleniyor ve kayıtlı sonuç yeniden yayınlanıyor; outbox
-  kadar sağlam değil ama idempotency sayesinde tutarlı.
-- **Kimlik doğrulama yok:** `customerId` istekten geliyor. Gerçekte JWT/OAuth2'den alınır.
-- **Telafi (compensation) adımı yok:** sipariş iptali olsaydı `OrderCancelled` olayıyla stok iade edilirdi.
-- **Şema kayıt defteri yok:** olaylar düz JSON. Büyük sistemlerde Avro/Protobuf + Schema Registry kullanılır.
-- **Gözlemlenebilirlik sınırlı:** dağıtık tracing (OpenTelemetry), merkezi log ve metrik panosu eklenebilir.
-- **Entegrasyon testi yok:** Testcontainers ile gerçek Postgres/Kafka/Redis üzerinde test yazılabilir
-  (ipucu: bu projedeki 2 hata da birim testlerinden geçiyor ama entegrasyon testinde yakalanırdı).
-
-## Çalışma soruları
-
-1. `createOrder` içinde outbox yerine doğrudan `kafkaTemplate.send()` çağırsaydık hangi hata senaryoları oluşurdu?
-2. Outbox'tan Kafka'ya gönderim başarılı olup DB commit'i başarısız olursa ne olur? Sistem bunu nasıl tolere ediyor?
-3. order-service'i 2 replica çalıştırırken `FOR UPDATE SKIP LOCKED` olmasaydı ne olurdu?
-4. `order-events` topic'i 3 partition'lı. inventory-service'i 5 pod'a çıkarsak paralellik artar mı?
-5. Mesaj anahtarı (key) olarak `orderId` yerine `null` gönderseydik ne değişirdi?
-6. Redis cache'i yerine her pod'da in-memory (Caffeine) cache kullansaydık 2 replica'da ne sorun çıkardı?
-7. `@Transactional` bir metot aynı sınıfın başka bir metodundan çağrıldığında ne olur? Neden?
-8. Liveness ve readiness probe'larının farkı ne? Readiness'a DB kontrolü koymak mantıklı mı, liveness'a?
-9. `useOrderPolling` içindeki cleanup fonksiyonu olmasaydı ne olurdu? StrictMode bunu nasıl ortaya çıkarır?
-10. Bu projedeki 2 hatayı hangi testler yakalardı?
+| **Transactional Outbox** | `order-service/.../service/OrderService.java` (`createOrder`), `outbox/*` | Write to the DB and Kafka all-or-nothing (the dual write problem) |
+| **FOR UPDATE SKIP LOCKED** | `OutboxEventRepository.lockNextBatch` | Several pods never publish the same outbox row at the same time |
+| **At-least-once delivery + idempotent consumer** | `ReservationService.process`, `StockReserver.reserve`, `OrderService.applyInventoryResult` | Kafka can deliver a message more than once |
+| **Kafka partition key** | `OutboxRelay.send`, `OrderEventListener` | Events for the same order go to the same partition, in order |
+| **Retry + Dead Letter Topic** | `config/KafkaConfig.java` (both services) | A broken message (poison pill) doesn't block the partition |
+|

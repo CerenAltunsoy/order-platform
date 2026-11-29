@@ -2,6 +2,7 @@ package com.example.inventory.service;
 
 import java.math.BigDecimal;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Transactional;
 
 import com.example.inventory.domain.ProcessedOrder;
 import com.example.inventory.domain.ProcessedOrderRepository;
@@ -10,7 +11,7 @@ import com.example.inventory.domain.ProductNotFoundException;
 import com.example.inventory.messaging.InventoryResultEvent;
 import com.example.inventory.messaging.OrderCreatedEvent;
 import com.example.inventory.domain.ProductRepository;
-import jakarta.transaction.Transactional;
+
 
 @Component
 public class StockReserver {

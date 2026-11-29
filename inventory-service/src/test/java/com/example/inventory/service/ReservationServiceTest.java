@@ -27,13 +27,15 @@ class ReservationServiceTest {
     private ProductRepository productRepository;
     private ProcessedOrderRepository processedOrderRepository;
     private ReservationService service;
+    private StockReserver stockReserver;
 
     @BeforeEach
     void setUp() {
         productRepository = mock(ProductRepository.class);
         processedOrderRepository = mock(ProcessedOrderRepository.class);
+        stockReserver = mock(StockReserver.class);
         when(processedOrderRepository.findById(any())).thenReturn(Optional.empty());
-        service = new ReservationService(productRepository, processedOrderRepository);
+        service = new ReservationService(productRepository, processedOrderRepository, stockReserver);
     }
 
     @Test

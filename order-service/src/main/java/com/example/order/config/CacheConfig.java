@@ -2,6 +2,8 @@ package com.example.order.config;
 
 import com.example.order.api.dto.OrderDto;
 import com.fasterxml.jackson.databind.ObjectMapper;
+
+import java.time.Duration;
 import org.springframework.cache.annotation.EnableCaching;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -23,12 +25,14 @@ public class CacheConfig {
         var orderSerializer = new Jackson2JsonRedisSerializer<>(objectMapper, OrderDto.class);
 
         RedisCacheConfiguration ordersCache = RedisCacheConfiguration.defaultCacheConfig()
+                .entryTtl(Duration.ofMinutes(10))
                 .prefixCacheNameWith("order-service:")
                 .disableCachingNullValues()
                 .serializeValuesWith(RedisSerializationContext.SerializationPair.fromSerializer(orderSerializer));
 
         return RedisCacheManager.builder(connectionFactory)
                 .withCacheConfiguration(CacheNames.ORDERS, ordersCache)
+                .transactionAware()
                 .build();
     }
 }

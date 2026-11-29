@@ -2,19 +2,12 @@ package com.example.inventory.service;
 
 import com.example.inventory.domain.ProcessedOrder;
 import com.example.inventory.domain.ProcessedOrderRepository;
-import com.example.inventory.domain.Product;
-import com.example.inventory.domain.ProductNotFoundException;
-import com.example.inventory.domain.ProductRepository;
 import com.example.inventory.domain.ReservationException;
 import com.example.inventory.messaging.InventoryResultEvent;
 import com.example.inventory.messaging.OrderCreatedEvent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
-
-import java.math.BigDecimal;
-import java.util.List;
 import java.util.Optional;
 
 /**
@@ -28,12 +21,12 @@ public class ReservationService {
 
     private static final Logger log = LoggerFactory.getLogger(ReservationService.class);
 
-    private final ProductRepository productRepository;
+
     private final ProcessedOrderRepository processedOrderRepository;
     private final StockReserver stockReserver;
 
-    public ReservationService(ProductRepository productRepository, ProcessedOrderRepository processedOrderRepository, StockReserver stockReserver) {
-        this.productRepository = productRepository;
+    public ReservationService(ProcessedOrderRepository processedOrderRepository, StockReserver stockReserver) {
+
         this.processedOrderRepository = processedOrderRepository;
         this.stockReserver = stockReserver;
     }

@@ -35,7 +35,7 @@ class ReservationServiceTest {
         processedOrderRepository = mock(ProcessedOrderRepository.class);
         stockReserver = mock(StockReserver.class);
         when(processedOrderRepository.findById(any())).thenReturn(Optional.empty());
-        service = new ReservationService(productRepository, processedOrderRepository, stockReserver);
+        service = new ReservationService(processedOrderRepository, stockReserver);
     }
 
     @Test

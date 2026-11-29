@@ -2,19 +2,12 @@ package com.example.inventory.service;
 
 import com.example.inventory.domain.ProcessedOrder;
 import com.example.inventory.domain.ProcessedOrderRepository;
-import com.example.inventory.domain.Product;
-import com.example.inventory.domain.ProductNotFoundException;
-import com.example.inventory.domain.ProductRepository;
 import com.example.inventory.domain.ReservationException;
 import com.example.inventory.messaging.InventoryResultEvent;
 import com.example.inventory.messaging.OrderCreatedEvent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
-
-import java.math.BigDecimal;
-import java.util.List;
 import java.util.Optional;
 
 /**
@@ -28,12 +21,14 @@ public class ReservationService {
 
     private static final Logger log = LoggerFactory.getLogger(ReservationService.class);
 
-    private final ProductRepository productRepository;
-    private final ProcessedOrderRepository processedOrderRepository;
 
-    public ReservationService(ProductRepository productRepository, ProcessedOrderRepository processedOrderRepository) {
-        this.productRepository = productRepository;
+    private final ProcessedOrderRepository processedOrderRepository;
+    private final StockReserver stockReserver;
+
+    public ReservationService(ProcessedOrderRepository processedOrderRepository, StockReserver stockReserver) {
+
         this.processedOrderRepository = processedOrderRepository;
+        this.stockReserver = stockReserver;
     }
 
     /**
@@ -48,36 +43,14 @@ public class ReservationService {
             return alreadyProcessed.get().toResultEvent();
         }
 
-        InventoryResultEvent result;
         try {
-            BigDecimal total = reserveStock(event.items());
-            result = InventoryResultEvent.reserved(event.orderId(), total);
-            log.info("Sipariş {} için stok ayrıldı, toplam={}", event.orderId(), total);
+            return stockReserver.reserve(event); // proxy üzerinden → gerçek transaction
         } catch (ReservationException e) {
-            result = InventoryResultEvent.rejected(event.orderId(), e.getMessage());
-            log.info("Sipariş {} reddedildi: {}", event.orderId(), e.getMessage());
+            // exception proxy'den çıktı → rollback oldu, hiçbir stok değişmedi
+            var result = InventoryResultEvent.rejected(event.orderId(), e.getMessage());
+            processedOrderRepository.save(ProcessedOrder.from(result));
+            return result;
         }
-
-        processedOrderRepository.save(ProcessedOrder.from(result));
-        return result;
     }
 
-    /**
-     * Kalemleri sırayla düşer. Herhangi bir kalemde exception fırlarsa transaction
-     * rollback olur ve önceki kalemlerde yapılan düşümler de geri alınır.
-     */
-    @Transactional
-    public BigDecimal reserveStock(List<OrderCreatedEvent.Item> items) {
-        BigDecimal total = BigDecimal.ZERO;
-        for (OrderCreatedEvent.Item item : items) {
-            Product product = productRepository.findById(item.productId())
-                    .orElseThrow(() -> new ProductNotFoundException(item.productId()));
-
-            product.decreaseStock(item.quantity());
-            productRepository.save(product);
-
-            total = total.add(product.priceFor(item.quantity()));
-        }
-        return total;
-    }
 }
